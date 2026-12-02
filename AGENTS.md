@@ -157,13 +157,14 @@ Each of these shipped, was caught in production, and has a test now. They
 repeat in new code if you are not watching for them.
 
 **A category wide enough to hold two causes gets treated as the more
-comfortable one.** This has bitten three times:
+comfortable one.** This has bitten four times:
 
 | Status | Quietly meant two things |
 |---|---|
 | `no_data` | "the source has nothing" *and* "not published yet" — cost a permanent day of rainfall |
 | supersede rule | any later success covered an earlier failure — hid a real failure for a different day |
 | `failed` | "unreachable" *and* "answered with the wrong document" — retried something no retry could fix |
+| `failed` | "the archive is broken" *and* "this month has not opened yet" — the 404 was on the month's directory rather than the day's file, so the first of every month alerted |
 
 When several observations collapse into one, ask which the collapse may throw
 away. When a status covers two situations, ask whether they want the same

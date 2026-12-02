@@ -16,7 +16,9 @@ SAME RULES AS THE FLOOD REPORTS
 Every day is an `ingest_runs` row written before the fetch, so a killed run
 is visible and still owed. Catch-up uses the same planner (schedule.py). A
 day NASA has not published yet is `no_data`, retried for three days, which
-is two more than the Late product needs. Re-running a day writes nothing
+is two more than the Late product needs. That covers the 1st of a month too,
+where the whole month's directory is missing until the first file lands in
+it -- same fact, one level up the path. Re-running a day writes nothing
 twice (observation_key is unique).
 
 A district whose every cell is missing that day is skipped, not written as
@@ -40,7 +42,9 @@ from app.services.weather.imerg import (
     OPENDAP_DIR,
     EarthdataAuthError,
     ImergClient,
+    MonthDirectoryMissing,
     district_rainfall,
+    month_may_be_unopened,
 )
 from app.services.weather.points import load_points
 
@@ -120,6 +124,19 @@ def ingest_one_day(db, imerg: ImergClient, day: date) -> dict:
     except EarthdataAuthError:
         finish_run(db, run, status="failed", error="Earthdata credentials rejected")
         raise
+    except MonthDirectoryMissing as exc:
+        # On the 1st of a month the month's directory 404s until NASA puts the
+        # first file in it. That is the same fact as "not published yet", one
+        # level up the path -- but it used to arrive here as a hard failure,
+        # so the watcher alerted on the 2nd of every month for a condition
+        # that fixes itself within the day. A missing directory for a month
+        # already over is a different matter and stays a failure.
+        if not month_may_be_unopened(day, date.today()):
+            finish_run(db, run, status="failed", error=f"{type(exc).__name__}: {exc}")
+            return {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"}
+        detail = f"not published yet -- no {exc.year}-{exc.month:02d} directory yet"
+        finish_run(db, run, status="no_data", error=detail)
+        return {"status": "no_data", "detail": detail}
     except Exception as exc:  # noqa: BLE001 -- recorded on the run, then reported
         finish_run(db, run, status="failed", error=f"{type(exc).__name__}: {exc}")
         return {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"}

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import date
@@ -71,6 +72,59 @@ ASSAM_BOX = (89.5, 96.2, 23.8, 28.3)  # west, east, south, north
 
 class EarthdataAuthError(FetchError):
     """Credentials missing, wrong, or the archive not authorised."""
+
+
+class MonthDirectoryMissing(FetchError):
+    """The archive has no directory for a whole month.
+
+    A month's directory is created along with the first file published into
+    it. So for the month still in progress this says nothing more than "not
+    published yet" -- the same fact `filename_for` reports as None when the
+    directory exists but the day's file does not. For any earlier month it
+    means the path moved or the dataset was withdrawn, which is a real
+    failure. Separating the two needs today's date, which this class does not
+    have, so the caller decides with `month_may_be_unopened`.
+    """
+
+    def __init__(self, year: int, month: int, url: str) -> None:
+        super().__init__(f"{url} returned HTTP 404 -- no directory for {year}-{month:02d}")
+        self.year = year
+        self.month = month
+
+
+def http_status(exc: FetchError) -> int | None:
+    """The HTTP status behind a FetchError, or None if it did not carry one.
+
+    Read off the HTTPError the client raised `from`, never matched inside the
+    message: a status looked for as a substring would also match one that
+    happens to sit in the URL, and a contract decided by searching text is
+    one this repository has already been bitten by once.
+    """
+    cause = exc.__cause__
+    return cause.code if isinstance(cause, urllib.error.HTTPError) else None
+
+
+# How far into a month the archive may still have no directory for it. The
+# Late run lags reality by about 14 hours, so the 1st is published during the
+# 2nd and the directory exists from then; three days is that plus room for a
+# bad night. The bound is the point of this constant. Without it, a dataset
+# whose path had moved would 404 every month including the current one, be
+# filed as "not published yet" every day, and reach the operator as a quiet
+# source rather than a failure -- a fortnight late, having dropped the days
+# the no_data window expired on.
+MONTH_OPENS_WITHIN_DAYS = 3
+
+
+def month_may_be_unopened(day: date, today: date) -> bool:
+    """Whether the archive could legitimately have no directory for day's month.
+
+    Only the month in progress, and only in its first few days. A month
+    already finished has had its directory for weeks, and so has one well
+    under way -- a 404 on either means the path moved or the dataset was
+    withdrawn, which is a real failure and has to stay one.
+    """
+    same_month = (day.year, day.month) == (today.year, today.month)
+    return same_month and today.day <= MONTH_OPENS_WITHIN_DAYS
 
 
 @dataclass(frozen=True)
@@ -225,7 +279,13 @@ class ImergClient:
 
     @lru_cache(maxsize=32)  # noqa: B019 -- per-instance cache, instance is per-run
     def _listing(self, year: int, month: int) -> dict[str, str]:
-        return filenames_in_listing(self._fetch(DATA_DIR.format(year=year, month=month)))
+        url = DATA_DIR.format(year=year, month=month)
+        try:
+            return filenames_in_listing(self._fetch(url))
+        except FetchError as exc:
+            if http_status(exc) == 404:
+                raise MonthDirectoryMissing(year, month, url) from exc
+            raise
 
     def filename_for(self, day: date) -> str | None:
         """None when the day is not published yet -- normal for the last day

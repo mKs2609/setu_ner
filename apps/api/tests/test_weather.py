@@ -8,17 +8,25 @@ archive's numbers mean what we think they mean -- that is what
 
 from __future__ import annotations
 
+import urllib.error
+from datetime import date
+
 import pytest
 
+from app.services.ingestion.http_client import FetchError
 from app.services.model.dataset import district_key
 from app.services.weather.imerg import (
     LAT_ORIGIN,
     LON_ORIGIN,
     Grid,
+    ImergClient,
+    MonthDirectoryMissing,
     check_alignment,
     district_rainfall,
     filenames_in_listing,
     grid_index,
+    http_status,
+    month_may_be_unopened,
     parse_ascii,
 )
 from app.services.weather.points import DistrictPoint, coverage, load_points
@@ -145,3 +153,148 @@ def test_a_name_that_lost_a_letter_to_the_page_margin_is_repaired():
     assert district_key("hemaji") == district_key("Dhemaji") == "dhemaji"
     # Real districts with similar names stay separate.
     assert district_key("Kamrup") != district_key("Kamrup (M)")
+
+
+# --- The month boundary -------------------------------------------------
+#
+# NASA creates a month's directory along with the first file published into
+# it, so for a few hours on the 1st of every month the directory itself
+# 404s. That used to surface as a hard `failed` run, while the very same
+# fact one level down -- directory present, day's file not in it yet -- was
+# a calm `no_data`. The watcher duly alerted on the 2nd of October, November
+# and December 2026 for a condition that fixed itself the same day.
+
+
+def _fetch_error(status: int) -> FetchError:
+    """A FetchError carrying a real HTTPError, the way PoliteClient raises it."""
+    cause = urllib.error.HTTPError(
+        url="https://example.invalid/", code=status, msg="x", hdrs=None, fp=None
+    )
+    try:
+        raise FetchError(f"https://example.invalid/ returned HTTP {status}") from cause
+    except FetchError as exc:
+        return exc
+
+
+def test_the_status_is_read_from_the_error_not_matched_in_its_text():
+    """A substring search would find the 404 sitting in this URL."""
+    assert http_status(_fetch_error(404)) == 404
+    assert http_status(_fetch_error(500)) == 500
+
+    cause = urllib.error.HTTPError(
+        url="https://example.invalid/archive/404/", code=500, msg="x", hdrs=None, fp=None
+    )
+    try:
+        raise FetchError("https://example.invalid/archive/404/ failed") from cause
+    except FetchError as exc:
+        assert http_status(exc) == 500
+
+    assert http_status(FetchError("no HTTP status behind this one")) is None
+
+
+def test_a_month_still_running_may_have_no_directory_yet():
+    today = date(2026, 12, 2)
+    assert month_may_be_unopened(date(2026, 12, 1), today) is True
+    assert month_may_be_unopened(date(2026, 12, 2), today) is True
+
+
+def test_a_month_well_under_way_must_have_its_directory_too():
+    """The bound that keeps a moved dataset path loud instead of quiet."""
+    assert month_may_be_unopened(date(2026, 12, 1), date(2026, 12, 4)) is False
+    assert month_may_be_unopened(date(2026, 12, 1), date(2026, 12, 20)) is False
+
+
+def test_a_month_already_over_must_have_its_directory():
+    """Otherwise the path moved or the dataset was withdrawn -- a real failure."""
+    today = date(2026, 12, 2)
+    assert month_may_be_unopened(date(2026, 11, 30), today) is False
+    assert month_may_be_unopened(date(2025, 12, 1), today) is False
+
+
+def test_a_404_on_the_month_directory_is_raised_as_its_own_error(monkeypatch):
+    monkeypatch.setenv("EARTHDATA_USERNAME", "test-user")
+    monkeypatch.setenv("EARTHDATA_PASSWORD", "test-password")
+
+    class Missing:
+        def fetch(self, url):
+            raise _fetch_error(404)
+
+    client = ImergClient(client=Missing())
+    with pytest.raises(MonthDirectoryMissing) as caught:
+        client.filename_for(date(2026, 12, 1))
+    assert (caught.value.year, caught.value.month) == (2026, 12)
+
+
+def test_any_other_failure_on_the_listing_stays_a_plain_fetch_error(monkeypatch):
+    """A 500 is the archive being broken, not a month that has not started."""
+    monkeypatch.setenv("EARTHDATA_USERNAME", "test-user")
+    monkeypatch.setenv("EARTHDATA_PASSWORD", "test-password")
+
+    class Broken:
+        def fetch(self, url):
+            raise _fetch_error(500)
+
+    client = ImergClient(client=Broken())
+    with pytest.raises(FetchError) as caught:
+        client.filename_for(date(2026, 12, 1))
+    assert not isinstance(caught.value, MonthDirectoryMissing)
+
+
+def _ingest_outcome(day, today, monkeypatch):
+    """Run ingest_one_day against a client that finds no month directory.
+
+    start_run and finish_run both commit, and the table they commit to is the
+    one the watcher reads -- so they are stubbed rather than handed a database
+    to write test rows into. The clock is fixed too: the branch under test
+    asks what day it is, so a test that used the real one would start failing
+    partway through every month.
+    """
+    from app.services.weather import ingest as weather_ingest
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return today
+
+    recorded = {}
+    monkeypatch.setattr(weather_ingest, "date", FixedDate)
+    monkeypatch.setattr(weather_ingest, "start_run", lambda db, **kw: object())
+
+    def record(db, run, *, status, error=None, **kw):
+        recorded["status"], recorded["error"] = status, error
+
+    monkeypatch.setattr(weather_ingest, "finish_run", record)
+
+    class NoDirectory:
+        def grid_for(self, day, box):
+            raise MonthDirectoryMissing(day.year, day.month, "https://example.invalid/")
+
+    result = weather_ingest.ingest_one_day(None, NoDirectory(), day)
+    assert result["status"] == recorded["status"]
+    return recorded
+
+
+def test_the_month_that_has_not_opened_yet_is_no_data_not_a_failure(monkeypatch):
+    """The 1st of the month, asked for on the 2nd, before the first file lands."""
+    recorded = _ingest_outcome(date(2026, 12, 1), date(2026, 12, 2), monkeypatch)
+    assert recorded["status"] == "no_data"
+    assert "not published yet" in recorded["error"]
+
+
+def test_a_month_long_finished_with_no_directory_is_still_a_failure(monkeypatch):
+    """The path moved or the dataset was withdrawn. Someone needs to know."""
+    recorded = _ingest_outcome(date(2025, 12, 1), date(2026, 12, 2), monkeypatch)
+    assert recorded["status"] == "failed"
+    assert "MonthDirectoryMissing" in recorded["error"]
+
+
+def test_a_month_still_missing_days_later_is_a_failure_not_a_quiet_source(monkeypatch):
+    """The regression this bound exists for.
+
+    A dataset whose path moved 404s every month, the current one included. If
+    that stayed `no_data` it would read to the watcher as a source with
+    nothing to say -- a note, not an alert -- while the no_data window quietly
+    dropped the days underneath it.
+    """
+    recorded = _ingest_outcome(date(2026, 12, 1), date(2026, 12, 9), monkeypatch)
+    assert recorded["status"] == "failed"
